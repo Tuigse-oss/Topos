@@ -272,7 +272,7 @@ fn unix_seconds(time: SystemTime) -> Option<i64> {
 }
 
 /// One mounted filesystem for the drive picker.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveInfo {
     /// Display name, e.g. `C:\` on Windows or `/` elsewhere.
     pub mount: String,
@@ -280,26 +280,95 @@ pub struct DriveInfo {
     pub free_bytes: u64,
 }
 
+/// Probe over mounted filesystems that reads capacity and free space only
+/// (skipping disk-kind IOCTLs and I/O counters). Each refresh builds a fresh
+/// `sysinfo::Disks` snapshot so a failed storage query on Windows reports
+/// `total_bytes == 0` instead of silently re-emitting stale cached values.
+pub struct DriveList {
+    had_disks: bool,
+}
+
+impl DriveList {
+    /// Create a drive probe. Returns `None` if `sysinfo` cannot initialise
+    /// disk enumeration on this platform.
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        Self::with_known_drives(false)
+    }
+
+    /// Create a drive probe seeded with whether drives were already known
+    /// (e.g. from startup enumeration), so an unexpected empty first refresh
+    /// is confirmed once before clearing the list.
+    #[must_use]
+    pub fn with_known_drives(had_disks: bool) -> Option<Self> {
+        sysinfo::Disks::new().ok().map(|_| Self { had_disks })
+    }
+
+    /// Enumerate mounted filesystems and refresh capacity and free space.
+    #[must_use]
+    pub fn refresh_all(&mut self) -> Vec<DriveInfo> {
+        let storage = sysinfo::DiskRefreshKind::nothing().with_storage();
+        let mut out = sysinfo::Disks::new_with_refreshed_list_specifics(storage)
+            .map(|disks| collect_drives(&disks))
+            .unwrap_or_default();
+        // Confirm an unexpected drop to zero drives once so a one-shot
+        // enumeration glitch does not clear the list, while still allowing
+        // the last listed drive to disappear when genuinely unmounted.
+        if self.had_disks && out.is_empty() {
+            out = sysinfo::Disks::new_with_refreshed_list_specifics(storage)
+                .map(|disks| collect_drives(&disks))
+                .unwrap_or_default();
+        }
+        self.had_disks = !out.is_empty();
+        out
+    }
+}
+
+fn drive_info(disk: &sysinfo::Disk) -> DriveInfo {
+    DriveInfo {
+        mount: disk.mount_point().to_string_lossy().into_owned(),
+        total_bytes: disk.total_space(),
+        free_bytes: disk.available_space(),
+    }
+}
+
+fn collect_drives(disks: &sysinfo::Disks) -> Vec<DriveInfo> {
+    let mut out: Vec<DriveInfo> = disks.iter().map(drive_info).collect();
+    out.sort_by(|a, b| a.mount.cmp(&b.mount));
+    out
+}
+
+/// Enumerate mounted filesystem roots without querying capacity, disk kind,
+/// or I/O counters, leaving per-volume capacity probes to callers.
+///
+/// Backed by `sysinfo` (`DiskRefreshKind::nothing()`) so this crate keeps
+/// `#![forbid(unsafe_code)]` with no extra dependencies while still picking up
+/// non-letter NTFS folder mount points on its own background worker.
+#[must_use]
+pub fn drive_mounts() -> Vec<String> {
+    let mut mounts: Vec<String> =
+        sysinfo::Disks::new_with_refreshed_list_specifics(sysinfo::DiskRefreshKind::nothing())
+            .map(|disks| {
+                disks
+                    .iter()
+                    .map(|disk| disk.mount_point().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+    mounts.sort();
+    mounts.dedup();
+    mounts
+}
+
 /// List mounted filesystems with capacity. Backed by `sysinfo` so this crate
 /// needs no `unsafe` of its own on any platform.
 #[must_use]
 pub fn drives() -> Vec<DriveInfo> {
-    use sysinfo::Disks;
     // Listing can fail (sysinfo 0.40 reports why). Topos then offers no
     // drives, as on a system without any; folders still scan by path.
-    let Ok(disks) = Disks::new_with_refreshed_list() else {
-        return Vec::new();
-    };
-    let mut out: Vec<DriveInfo> = disks
-        .iter()
-        .map(|disk| DriveInfo {
-            mount: disk.mount_point().to_string_lossy().into_owned(),
-            total_bytes: disk.total_space(),
-            free_bytes: disk.available_space(),
-        })
-        .collect();
-    out.sort_by(|a, b| a.mount.cmp(&b.mount));
-    out
+    DriveList::new()
+        .map(|mut list| list.refresh_all())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -496,5 +565,19 @@ mod tests {
         let ordered: Vec<&str> = list.iter().map(|info| info.mount.as_str()).collect();
         assert_eq!(mounts, ordered);
         assert!(list.iter().all(|info| info.total_bytes >= info.free_bytes));
+    }
+
+    #[test]
+    fn drive_list_refreshes_repeatedly() {
+        let mut probe = DriveList::new().unwrap();
+        let first = probe.refresh_all();
+        assert!(!first.is_empty());
+        let second = probe.refresh_all();
+        assert!(!second.is_empty());
+        assert!(
+            second
+                .iter()
+                .all(|info| info.total_bytes >= info.free_bytes)
+        );
     }
 }
