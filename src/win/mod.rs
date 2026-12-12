@@ -26,11 +26,13 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use topos::format::{self, exact_bytes, pretty_bytes};
 use topos::scanner;
-use topos::session::{Activity, DeleteRequest, Session, Settings};
+use topos::session::{
+    Activity, DeleteRequest, MountProbeResult, Session, Settings, WheelHintAnchor, WheelZoomTarget,
+};
 use topos::theme::{Appearance, Palette};
 use topos::treemap::{self, Density, Direction, NO_PARENT, TileKind};
 use topos::view::{self, FileType, Rgb, View};
@@ -39,12 +41,27 @@ use winsafe::{self as w, co, guard::DeleteObjectGuard, gui, prelude::*};
 use gdi::Fonts;
 use toolbar::{Pointer, Slot, Tool};
 
-/// Polls background work while a scan or delete runs.
+/// Polls background work while a scan, delete, or cache read runs.
 const POLL_TIMER: usize = 1;
 const POLL_MS: u32 = 33;
 /// Shows the hover tooltip once the pointer rests on a tile.
 const TIP_TIMER: usize = 2;
 const TIP_DELAY_MS: u32 = 400;
+/// Refreshes the current drive's free space while the window is visible, so
+/// space cleared in another window shows up without a manual reload.
+const DRIVES_TIMER: usize = 3;
+const DRIVES_POLL_MS: u32 = 3_000;
+/// Collects results from an in-flight drive refresh when no scan or delete is
+/// running: checks once quickly, then backs off if a volume is slow.
+const DRIVE_RESULT_TIMER: usize = 4;
+const DRIVE_RESULT_FAST_MS: u32 = 50;
+const DRIVE_RESULT_SLOW_MS: u32 = 500;
+/// Clears an expired unselected wheel anchor so the status hint updates as
+/// soon as the anchor stops locking scroll-up.
+const WHEEL_ANCHOR_TIMER: usize = 5;
+/// Maximum time the drive menu waits for a fresh drive snapshot before
+/// opening with the last known values (never stalls on a slow volume).
+const DRIVE_MENU_WAIT: Duration = Duration::from_millis(100);
 
 /// The window's icon group in the exe (`build.rs`): Windows halves its large
 /// frame for the title bar, and this group's large frames are the small
@@ -57,6 +74,7 @@ const CMD_REVEAL: u16 = 102;
 const CMD_ZOOM_IN: u16 = 103;
 const CMD_ZOOM_OUT: u16 = 104;
 const CMD_DELETE: u16 = 105;
+const CMD_CLEAR_SELECT: u16 = 106;
 const SET_FREE_SPACE: u16 = 201;
 const SET_CONFIRM: u16 = 202;
 const SET_BY_TYPE: u16 = 203;
@@ -78,6 +96,13 @@ const CMD_HELP: u16 = 501;
 const CMD_ABOUT: u16 = 502;
 /// One notch of a mouse wheel.
 const WHEEL_NOTCH: i32 = 120;
+/// Pause after which buffered touchpad pinch deltas and continuous wheel/touch
+/// hover-gesture anchors reset so a new gesture starts fresh.
+const WHEEL_GESTURE_IDLE: Duration = Duration::from_millis(400);
+/// Shorter anchor pause for full-notch unmodified `WM_MOUSEWHEEL` streams: long
+/// enough to hold a touchpad's consecutive `+120` swipe packets on the initial
+/// folder, short enough that deliberate separate wheel clicks feel responsive.
+const WHEEL_BURST_IDLE: Duration = Duration::from_millis(250);
 const BUTTON_MOVE: u16 = 1001;
 
 /// Open the window, scanning `start` (or the first drive), and run until it
@@ -106,6 +131,8 @@ struct MapCache {
     /// Tiles and captions, ready to copy to the screen.
     bitmap: DeleteObjectGuard<w::HBITMAP>,
     classic_font: bool,
+    /// Total capacity of the drive shown in the free-space tile, when shown.
+    free_total: Option<u64>,
 }
 
 /// Where a click in the breadcrumb row goes.
@@ -126,6 +153,148 @@ struct Shown {
     status: [String; 2],
     drives: Vec<String>,
     drive_index: Option<u32>,
+}
+
+enum MapHit {
+    Hit(Vec<usize>),
+    Miss,
+    Stale,
+    Unavailable,
+}
+
+#[derive(Clone, Copy)]
+enum WheelTick {
+    /// Exact `MSG.time` captured from the message queue before dispatch.
+    Queued(u32),
+    /// Dispatch-time tick (`GetTickCount64() as u32`) when no queued wheel
+    /// message was peeked ahead of dispatch.
+    Dispatched(u32),
+}
+
+/// Wheel and touchpad-gesture tracking state kept on [`Ui`].
+#[derive(Default)]
+struct WheelGesture {
+    /// Wheel movement not yet a whole notch (touchpads send small steps).
+    delta: i32,
+    /// Scan generation that produced any non-zero fractional remainder in
+    /// `delta`, so a rescan never combines old fractional steps with a new tree.
+    remainder_generation: Option<u64>,
+    /// When the last wheel/touch-gesture message finished handling.
+    at: Option<Instant>,
+    /// Timestamp of the last wheel/touch-gesture message, distinguishing exact
+    /// queued `MSG.time` from fallback dispatch time so backwards jumps after
+    /// an unexpected stall never falsely merge separate gestures.
+    tick: Option<WheelTick>,
+    /// Next queued wheel message peeked before returning to the message loop
+    /// (`(message, wParam, lParam, time)`) so its exact `MSG.time` is known
+    /// when dispatched.
+    peeked: Option<(co::WM, usize, isize, u32)>,
+    /// System tick (`GetTickCount64() as u32`) when the queue was last observed
+    /// empty of wheel messages, bounding `T2 - T1` if a first packet fell back
+    /// to dispatch time.
+    queue_empty_tick: Option<u32>,
+    /// Scan generation when the active wheel/touch gesture began, so a rescan
+    /// landing mid-gesture never retargets or restarts the rest of the gesture.
+    generation: Option<u64>,
+    /// Screen coordinates where the active wheel/touch gesture began, so
+    /// pointer movement anywhere (on-map or off-map) starts a fresh gesture.
+    pos: Option<(i32, i32)>,
+    /// Whether the active wheel stream has been continuous (pointer wheel,
+    /// pinch, or sub-notch high-res steps) since the last idle boundary.
+    continuous: bool,
+    /// Whether the active wheel stream is a `MK_CONTROL` pinch-to-zoom stream.
+    pinch: bool,
+    /// Folder anchored at the start of an unselected wheel/pinch gesture,
+    /// preventing re-layout inertia from drifting into unrelated tiles.
+    target: Option<Vec<usize>>,
+}
+
+impl WheelGesture {
+    /// Clear all wheel and gesture state (leaving `queue_empty_tick` intact).
+    fn reset(&mut self) {
+        let queue_empty_tick = self.queue_empty_tick;
+        *self = Self {
+            queue_empty_tick,
+            ..Self::default()
+        };
+    }
+
+    fn clear_remainder(&mut self) {
+        self.delta = 0;
+        self.remainder_generation = None;
+    }
+
+    /// End the active gesture when the pointer moves or leaves a control,
+    /// clearing any partial pinch remainder while preserving unmodified
+    /// high-resolution wheel remainder. Returns whether state was cleared.
+    fn end_gesture(&mut self) -> bool {
+        if self.target.is_none() && self.generation.is_none() && !self.pinch {
+            return false;
+        }
+        self.target = None;
+        self.generation = None;
+        self.pos = None;
+        self.at = None;
+        self.tick = None;
+        if self.pinch {
+            self.clear_remainder();
+            self.pinch = false;
+        }
+        true
+    }
+
+    /// Check whether the idle window has elapsed on `WHEEL_ANCHOR_TIMER`.
+    /// Returns `Some(remaining_ms)` to re-arm the timer if early, or `None`
+    /// once expired (clearing gesture state and any fractional pinch delta).
+    fn expire_on_timer(&mut self) -> Option<u32> {
+        let at = self.at?;
+        let idle = self.anchor_idle();
+        if let Some(left) = idle.checked_sub(at.elapsed())
+            && !left.is_zero()
+        {
+            return Some(u32::try_from(left.as_millis()).unwrap_or(1).max(16));
+        }
+        self.at = None;
+        self.tick = None;
+        self.target = None;
+        self.generation = None;
+        self.pos = None;
+        if self.pinch {
+            self.clear_remainder();
+        }
+        None
+    }
+
+    fn anchor_idle(&self) -> Duration {
+        if self.continuous {
+            WHEEL_GESTURE_IDLE
+        } else {
+            WHEEL_BURST_IDLE
+        }
+    }
+
+    fn gesture_active(&self) -> bool {
+        self.at.is_some_and(|at| at.elapsed() <= self.anchor_idle())
+    }
+
+    fn active_anchor(&self, generation: u64) -> WheelHintAnchor<'_> {
+        if !self.gesture_active() {
+            return WheelHintAnchor::None;
+        }
+        // If a rescan finished mid-gesture (whether the gesture started
+        // selected or unselected), keep the in-flight gesture stopped until
+        // it ends or the pointer moves.
+        if self
+            .generation
+            .is_some_and(|gesture_gen| gesture_gen != generation)
+        {
+            return WheelHintAnchor::Stopped;
+        }
+        match self.target.as_deref() {
+            Some(folder) => WheelHintAnchor::Folder(folder),
+            None => WheelHintAnchor::None,
+        }
+    }
 }
 
 /// Window-side state: fonts, the painted map, and pointer tracking.
@@ -155,15 +324,18 @@ struct Ui {
     /// while the pointer rests on the map, and the status line saying so.
     target: Option<usize>,
     hint: Option<String>,
-    /// Wheel movement not yet a whole notch (touchpads send small steps).
-    wheel: i32,
+    wheel: WheelGesture,
     crumb_hover: Option<usize>,
     /// The breadcrumb button held down, drawn pressed.
     crumb_pressed: Option<usize>,
     crumbs_tracking: bool,
     drives_hover: bool,
     drives_tracking: bool,
+    status_tracking: bool,
+    wnd_tracking: bool,
     polling: bool,
+    drive_result_poll: Option<u32>,
+    drives_polling: bool,
     shown: Shown,
     /// The colours everything is drawn with right now.
     palette: &'static Palette,
@@ -202,13 +374,17 @@ impl Ui {
             crumbs: Vec::new(),
             target: None,
             hint: None,
-            wheel: 0,
+            wheel: WheelGesture::default(),
             crumb_hover: None,
             crumb_pressed: None,
             crumbs_tracking: false,
             drives_hover: false,
             drives_tracking: false,
+            status_tracking: false,
+            wnd_tracking: false,
             polling: false,
+            drive_result_poll: None,
+            drives_polling: false,
             shown: Shown::default(),
             palette: Palette::of(false),
             busy_since: None,
@@ -223,6 +399,10 @@ impl Ui {
 
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
+    }
+
+    fn active_wheel_anchor(&self, generation: u64) -> WheelHintAnchor<'_> {
+        self.wheel.active_anchor(generation)
     }
 }
 
@@ -286,7 +466,13 @@ impl App {
             .as_deref()
             .and_then(|path| Settings::load(path).ok())
             .unwrap_or_default();
-        let mut session = Session::new(start, scanner::drives(), data_dir.clone());
+        let mut session = Session::new_paused(start, scanner::drives(), data_dir.clone());
+        session.set_mount_probe(probe_mount_space);
+        session.set_mount_discover(discover_mounts);
+        session.set_supplemental_mounts(scanner::drive_mounts);
+        session.set_volume_identity(resolve_volume_identity);
+        session.start_initial_scan();
+        session.refresh_target_drive_space();
         session.settings = settings;
         session.system_dark = system_wants_dark();
         let app = Self {
@@ -319,6 +505,7 @@ impl App {
             app.apply_theme();
             app.layout();
             app.ensure_polling();
+            app.sync_drives_timer(false);
             app.refresh();
             let _ = app.map.hwnd().SetFocus();
             Ok(0)
@@ -330,6 +517,7 @@ impl App {
             {
                 ui.map_back_buffer = None;
             }
+            app.sync_drives_timer(true);
             app.layout();
             Ok(())
         });
@@ -369,7 +557,40 @@ impl App {
         });
         let app = self.clone();
         self.wnd.on().wm_timer(POLL_TIMER, move || {
-            app.tick();
+            app.poll_session(false);
+            Ok(())
+        });
+        let app = self.clone();
+        self.wnd.on().wm_timer(DRIVE_RESULT_TIMER, move || {
+            app.poll_session(true);
+            Ok(())
+        });
+        let app = self.clone();
+        self.wnd.on().wm_timer(DRIVES_TIMER, move || {
+            app.poll_target_drive_space();
+            Ok(())
+        });
+        // Returning from Explorer, Disk Cleanup, or emptying the Recycle Bin:
+        // refresh all mounted drives' free space off the UI thread.
+        let app = self.clone();
+        self.wnd.on().wm_activate_app(move |p| {
+            if p.is_being_activated {
+                app.refresh_drives();
+            }
+            Ok(())
+        });
+        // A drive mounted or removed while Topos is open.
+        let app = self.clone();
+        self.wnd.on().wm_device_change(move |p| {
+            let volume_event = matches!(
+                p.event,
+                co::DBT::DEVICEARRIVAL | co::DBT::DEVICEREMOVECOMPLETE
+            ) && p
+                .data
+                .is_none_or(|hdr| hdr.dbch_devicetype == co::DBT_DEVTYP::VOLUME);
+            if volume_event {
+                app.refresh_drives();
+            }
             Ok(())
         });
         // Keys belong to the map, whichever child winsafe hands the main
@@ -378,6 +599,38 @@ impl App {
         self.wnd.on().wm_set_focus(move |_| {
             let _ = app.map.hwnd().SetFocus();
             Ok(())
+        });
+        let app = self.clone();
+        self.wnd.on().wm_mouse_move(move |p| {
+            if let Ok(mut ui) = app.ui.try_borrow_mut()
+                && !ui.wnd_tracking
+                && let Some(hwnd) = app.wnd.hwnd().GetAncestor(co::GA::ROOT)
+            {
+                ui.wnd_tracking = track_leave_hwnd(hwnd);
+            }
+            app.note_pointer_move(app.wnd.hwnd(), p.coords);
+            Ok(())
+        });
+        let app = self.clone();
+        self.wnd.on().wm_mouse_leave(move || {
+            if let Ok(mut ui) = app.ui.try_borrow_mut() {
+                ui.wnd_tracking = false;
+            }
+            app.note_pointer_leave();
+            Ok(())
+        });
+        // Forward wheel and Precision Touchpad zoom gestures that bubble to
+        // the top-level window (e.g. when the pointer rests over the toolbar
+        // or breadcrumbs while an item is selected on the map).
+        let app = self.clone();
+        self.wnd.on().wm(co::WM::MOUSEWHEEL, move |p| {
+            app.handle_mouse_wheel(p.wparam, p.lparam);
+            Ok(0)
+        });
+        let app = self.clone();
+        self.wnd.on().wm(co::WM::POINTERWHEEL, move |p| {
+            app.handle_pointer_wheel(p.wparam, p.lparam);
+            Ok(0)
         });
         // Windows announces a change of the app light/dark mode (among many
         // other settings) to every top-level window; re-read it each time.
@@ -439,6 +692,7 @@ impl App {
             client.right,
             status_h,
         );
+        self.peek_next_wheel();
     }
 
     /// Resolve the palette from the Appearance choice and Windows' mode, and
@@ -520,27 +774,165 @@ impl App {
         }
     }
 
-    /// Keep polling while background work runs.
+    /// Keep polling while background work runs: scan/delete/cache work uses
+    /// the 33 ms animation timer, while drive-only refreshes use a lightweight
+    /// timer that backs off on slow volumes and pauses when minimised.
     fn ensure_polling(&self) {
-        let busy = self.session.borrow().busy();
-        let mut ui = self.ui.borrow_mut();
-        if busy && !ui.polling {
-            ui.polling = self.wnd.hwnd().SetTimer(POLL_TIMER, POLL_MS, None).is_ok();
-        }
-    }
-
-    fn tick(&self) {
-        let Ok(mut session) = self.session.try_borrow_mut() else {
+        let (fast_work, drives_work) =
+            self.session.try_borrow().map_or((false, false), |session| {
+                (session.has_fast_work(), session.is_refreshing_drives())
+            });
+        let Ok(mut ui) = self.ui.try_borrow_mut() else {
             return;
         };
-        let changed = session.poll();
-        let busy = session.busy();
-        drop(session);
-        if !busy && let Ok(mut ui) = self.ui.try_borrow_mut() {
+        if fast_work {
+            if !ui.polling {
+                ui.polling = self.wnd.hwnd().SetTimer(POLL_TIMER, POLL_MS, None).is_ok();
+            }
+            if ui.drive_result_poll.is_some() {
+                let _ = self.wnd.hwnd().KillTimer(DRIVE_RESULT_TIMER);
+                ui.drive_result_poll = None;
+            }
+            return;
+        }
+        if ui.polling {
             let _ = self.wnd.hwnd().KillTimer(POLL_TIMER);
             ui.polling = false;
         }
-        self.refresh_after_poll(changed);
+        if drives_work && !self.wnd.hwnd().IsIconic() {
+            if ui.drive_result_poll.is_none()
+                && self
+                    .wnd
+                    .hwnd()
+                    .SetTimer(DRIVE_RESULT_TIMER, DRIVE_RESULT_FAST_MS, None)
+                    .is_ok()
+            {
+                ui.drive_result_poll = Some(DRIVE_RESULT_FAST_MS);
+            }
+        } else if ui.drive_result_poll.is_some() {
+            let _ = self.wnd.hwnd().KillTimer(DRIVE_RESULT_TIMER);
+            ui.drive_result_poll = None;
+        }
+    }
+
+    /// Pause the periodic drive-space timer (and any drive-only result timer)
+    /// while minimised so Topos wakes nothing in the background, and resume
+    /// them (optionally triggering a full refresh) when restored.
+    fn sync_drives_timer(&self, refresh_on_restore: bool) {
+        let iconic = self.wnd.hwnd().IsIconic();
+        let mut restored = false;
+        if let Ok(mut ui) = self.ui.try_borrow_mut() {
+            if iconic {
+                if ui.drives_polling {
+                    let _ = self.wnd.hwnd().KillTimer(DRIVES_TIMER);
+                    ui.drives_polling = false;
+                }
+                if ui.drive_result_poll.is_some() {
+                    let _ = self.wnd.hwnd().KillTimer(DRIVE_RESULT_TIMER);
+                    ui.drive_result_poll = None;
+                }
+            } else if !ui.drives_polling {
+                ui.drives_polling = self
+                    .wnd
+                    .hwnd()
+                    .SetTimer(DRIVES_TIMER, DRIVES_POLL_MS, None)
+                    .is_ok();
+                restored = refresh_on_restore;
+            }
+        }
+        if restored {
+            self.refresh_drives();
+        } else if !iconic {
+            self.ensure_polling();
+        }
+    }
+
+    /// Request a full drive-list and free-space refresh off the UI thread.
+    fn refresh_drives(&self) {
+        let changed = self
+            .session
+            .try_borrow_mut()
+            .is_ok_and(|mut session| session.refresh_drives());
+        self.ensure_polling();
+        if changed {
+            self.refresh();
+        }
+    }
+
+    /// Lightweight periodic check of the active target drive's free space
+    /// only (does not touch other volumes or run during an active scan).
+    fn poll_target_drive_space(&self) {
+        if self.wnd.hwnd().IsIconic() {
+            return;
+        }
+        let started = self.session.try_borrow_mut().is_ok_and(|mut session| {
+            if session.is_scanning() {
+                return false;
+            }
+            session.refresh_target_drive_space();
+            session.is_refreshing_drives()
+        });
+        if started
+            && let Ok(mut ui) = self.ui.try_borrow_mut()
+            && !ui.polling
+            && ui.drive_result_poll == Some(DRIVE_RESULT_SLOW_MS)
+            && self
+                .wnd
+                .hwnd()
+                .SetTimer(DRIVE_RESULT_TIMER, DRIVE_RESULT_FAST_MS, None)
+                .is_ok()
+        {
+            ui.drive_result_poll = Some(DRIVE_RESULT_FAST_MS);
+        }
+        self.ensure_polling();
+    }
+
+    fn poll_session(&self, from_drive_timer: bool) {
+        let Ok(mut session) = self.session.try_borrow_mut() else {
+            return;
+        };
+        let was_scanning = session.is_scanning();
+        let was_deleting = session.is_deleting();
+        let mut changed = session.poll();
+        if ((was_scanning && !session.is_scanning()) || (was_deleting && !session.is_deleting()))
+            && session.refresh_drives()
+        {
+            changed = true;
+        }
+        let scan_ended = was_scanning && !session.is_scanning();
+        let fast_work = session.has_fast_work();
+        let drives_work = session.is_refreshing_drives();
+        let animating = session.activity().is_some();
+        drop(session);
+
+        if from_drive_timer
+            && !fast_work
+            && drives_work
+            && !self.wnd.hwnd().IsIconic()
+            && let Ok(mut ui) = self.ui.try_borrow_mut()
+            && ui.drive_result_poll == Some(DRIVE_RESULT_FAST_MS)
+            && self
+                .wnd
+                .hwnd()
+                .SetTimer(DRIVE_RESULT_TIMER, DRIVE_RESULT_SLOW_MS, None)
+                .is_ok()
+        {
+            ui.drive_result_poll = Some(DRIVE_RESULT_SLOW_MS);
+        }
+        self.ensure_polling();
+
+        let needs_refresh = changed
+            || animating
+            || (!from_drive_timer && self.ui.try_borrow().is_ok_and(|ui| ui.busy_since.is_some()));
+        if needs_refresh {
+            self.refresh_after_poll(changed);
+        }
+        if scan_ended {
+            self.refresh_hover_hint();
+        }
+        if changed {
+            self.peek_next_wheel();
+        }
     }
 
     /// Bring the title, status bar, drive list, and drawn rows up to date
@@ -552,11 +944,13 @@ impl App {
     /// Polling keeps progress animated, but a map already on screen needs
     /// no paint until the session changes. Commands request a full refresh.
     fn refresh_after_poll(&self, changed: bool) {
-        let (title, status, drives, drive_index) = {
+        let was_busy = self.ui.try_borrow().is_ok_and(|ui| ui.busy_since.is_some());
+        let (title, status, drives, drive_index, animating) = {
             let Ok(session) = self.session.try_borrow() else {
                 return;
             };
-            self.update_progress(session.activity());
+            let activity = session.activity();
+            self.update_progress(activity);
             let status = [
                 session
                     .progress_line()
@@ -564,7 +958,13 @@ impl App {
                 session.totals_line().unwrap_or_default(),
             ];
             let (drives, drive_index) = drive_items(&session);
-            (session.title(), status, drives, drive_index)
+            (
+                session.title(),
+                status,
+                drives,
+                drive_index,
+                activity.is_some(),
+            )
         };
         let Ok(mut ui) = self.ui.try_borrow_mut() else {
             return;
@@ -591,7 +991,9 @@ impl App {
         if new_drives.is_some() || new_index {
             let _ = self.drives.hwnd().InvalidateRect(None, false);
         }
-        let _ = self.crumbs.hwnd().InvalidateRect(None, false);
+        if changed || animating || was_busy {
+            let _ = self.crumbs.hwnd().InvalidateRect(None, false);
+        }
         if changed {
             let _ = self.tools.hwnd().InvalidateRect(None, false);
         }
@@ -601,11 +1003,29 @@ impl App {
         if status_changed {
             let _ = self.status.hwnd().InvalidateRect(None, false);
         }
+        self.peek_next_wheel();
     }
 
     /// The drive menu, under the drive field: every drive with its free
     /// space, plus the folder on the map when it is not a drive.
     fn drive_menu(&self) {
+        // Refresh all drives before opening the menu, with a short bounded
+        // wait so free space is current without ever stalling on a slow disk.
+        if let Ok(mut session) = self.session.try_borrow_mut() {
+            session.refresh_drives_and_wait(DRIVE_MENU_WAIT);
+        }
+        self.ensure_polling();
+        self.refresh();
+        let mounts: Vec<PathBuf> = self.session.try_borrow().map_or_else(
+            |_| Vec::new(),
+            |session| {
+                session
+                    .drives()
+                    .iter()
+                    .map(|drive| PathBuf::from(&drive.mount))
+                    .collect()
+            },
+        );
         let (items, current, below) = {
             let Ok(ui) = self.ui.try_borrow() else {
                 return;
@@ -630,33 +1050,37 @@ impl App {
             })
             .collect();
         let choice = popup(self.drives.hwnd(), below, &entries);
-        if let Some(id) = choice.and_then(|id| id.checked_sub(CMD_DRIVE)) {
-            self.drive_chosen(usize::from(id));
+        if let Some(id) = choice.and_then(|id| id.checked_sub(CMD_DRIVE))
+            && let Some(root) = mounts.get(usize::from(id))
+        {
+            self.drive_chosen(root.clone());
         }
         if let Ok(mut ui) = self.ui.try_borrow_mut() {
             ui.drives_hover = false;
         }
         let _ = self.drives.hwnd().InvalidateRect(None, false);
+        self.peek_next_wheel();
     }
 
-    fn drive_chosen(&self, index: usize) {
+    fn drive_chosen(&self, root: PathBuf) {
         {
             let Ok(mut session) = self.session.try_borrow_mut() else {
                 return;
             };
-            let mount = session
+            // Revalidate that the clicked drive is still mounted in case it
+            // was unplugged while the popup menu was open.
+            let still_listed = session
                 .drives()
-                .get(index)
-                .map(|drive| PathBuf::from(&drive.mount));
-            // The extra item past the drives is the folder being shown.
-            if let Some(root) = mount
-                && session.target() != Some(root.as_path())
-            {
+                .iter()
+                .any(|drive| Path::new(&drive.mount) == root.as_path());
+            if still_listed && session.target() != Some(root.as_path()) {
                 session.start_scan(root);
             }
         }
+        self.reset_wheel();
         self.ensure_polling();
         self.refresh();
+        self.refresh_hover_hint();
         let _ = self.map.hwnd().SetFocus();
     }
 
@@ -674,7 +1098,10 @@ impl App {
                 };
                 match tool {
                     Tool::Reload if session.is_scanning() => session.stop_scan(),
-                    Tool::Reload => session.reload(),
+                    Tool::Reload => {
+                        session.reload();
+                        session.refresh_drives();
+                    }
                     Tool::ZoomFull => session.zoom_to(Vec::new()),
                     Tool::ZoomIn => session.zoom_in(),
                     Tool::ZoomOut => session.zoom_out(),
@@ -689,8 +1116,10 @@ impl App {
                 }
             }
         }
+        self.reset_wheel();
         self.ensure_polling();
         self.refresh();
+        self.refresh_hover_hint();
     }
 
     /// Back, Forward, or up one level, from the keyboard, the mouse's side
@@ -704,7 +1133,9 @@ impl App {
                 Nav::Home => session.zoom_to(Vec::new()),
             }
         }
+        self.reset_wheel();
         self.refresh();
+        self.refresh_hover_hint();
     }
 
     /// Move the selection to the neighbouring tile with an arrow key; with
@@ -742,7 +1173,9 @@ impl App {
                 session.set_status(line);
             }
         }
+        self.reset_wheel();
         self.refresh();
+        self.refresh_hover_hint();
     }
 
     /// Open the selection with its associated program (or show it in
@@ -976,6 +1409,7 @@ impl App {
             Some(CMD_ABOUT) => self.show_page(pages::Kind::About),
             _ => {}
         }
+        self.peek_next_wheel();
     }
 
     fn show_page(&self, kind: pages::Kind) {
@@ -985,6 +1419,7 @@ impl App {
         };
         pages::show(kind, &self.wnd, palette, dpi, self.data_dir.as_deref());
         let _ = self.map.hwnd().SetFocus();
+        self.peek_next_wheel();
     }
 
     // ---- map -----------------------------------------------------------
@@ -1002,7 +1437,7 @@ impl App {
         });
         let app = self.clone();
         self.map.on().wm_mouse_move(move |p| {
-            app.map_mouse_move(p.coords);
+            app.update_map_hover(p.coords, true);
             Ok(())
         });
         let app = self.clone();
@@ -1014,24 +1449,25 @@ impl App {
                 ui.tip = None;
                 ui.target = None;
                 ui.hint = None;
+                ui.wheel.reset();
             }
             let _ = app.map.hwnd().KillTimer(TIP_TIMER);
+            let _ = app.map.hwnd().KillTimer(WHEEL_ANCHOR_TIMER);
             let _ = app.map.hwnd().InvalidateRect(None, false);
             let _ = app.status.hwnd().InvalidateRect(None, false);
             Ok(())
         });
-        // The wheel zooms like a map: up goes one level into the folder
-        // under the pointer, down goes up a level. Its position comes in
-        // screen coordinates.
+        // Wheel and touchpad zoom gestures: when an item is selected on the
+        // current view, zoom strictly into that item and stop once reached;
+        // otherwise anchor to the folder under the pointer for the gesture.
         let app = self.clone();
         self.map.on().wm(co::WM::MOUSEWHEEL, move |p| {
-            let delta = i32::from((p.wparam >> 16) as u16 as i16);
-            let screen = w::POINT::with(
-                i32::from(p.lparam as u16 as i16),
-                i32::from((p.lparam >> 16) as u16 as i16),
-            );
-            let at = app.map.hwnd().ScreenToClient(screen).ok();
-            app.wheel(delta, at);
+            app.handle_mouse_wheel(p.wparam, p.lparam);
+            Ok(0)
+        });
+        let app = self.clone();
+        self.map.on().wm(co::WM::POINTERWHEEL, move |p| {
+            app.handle_pointer_wheel(p.wparam, p.lparam);
             Ok(0)
         });
         let app = self.clone();
@@ -1043,6 +1479,25 @@ impl App {
                 ui.tip = ui.mouse;
             }
             let _ = app.map.hwnd().InvalidateRect(None, false);
+            Ok(())
+        });
+        let app = self.clone();
+        self.map.on().wm_timer(WHEEL_ANCHOR_TIMER, move || {
+            let remaining = {
+                let Ok(mut ui) = app.ui.try_borrow_mut() else {
+                    return Ok(());
+                };
+                ui.wheel.expire_on_timer()
+            };
+            match remaining {
+                Some(ms) => {
+                    let _ = app.map.hwnd().SetTimer(WHEEL_ANCHOR_TIMER, ms, None);
+                }
+                None => {
+                    let _ = app.map.hwnd().KillTimer(WHEEL_ANCHOR_TIMER);
+                    app.refresh_hover_hint();
+                }
+            }
             Ok(())
         });
         let app = self.clone();
@@ -1085,76 +1540,604 @@ impl App {
     }
 
     /// The index path (from the scan root) of the node under a map point.
-    fn node_at(&self, at: w::POINT) -> Option<Vec<usize>> {
-        self.map_path(at, treemap::path_of)
+    fn node_at(&self, at: w::POINT) -> MapHit {
+        self.map_path_fresh(at, treemap::path_of)
     }
 
     /// The index path (from the scan root) of the folder a double-click at a
     /// map point opens.
-    fn folder_at(&self, at: w::POINT) -> Option<Vec<usize>> {
-        self.map_path(at, treemap::folder_of)
+    fn folder_at(&self, at: w::POINT) -> MapHit {
+        self.map_path_fresh(at, treemap::folder_of)
+    }
+
+    fn map_path_fresh(
+        &self,
+        at: w::POINT,
+        relative: fn(&[treemap::Tile], usize) -> Option<Vec<usize>>,
+    ) -> MapHit {
+        match self.map_path(at, relative) {
+            MapHit::Stale => {
+                let _ = self.map.hwnd().InvalidateRect(None, false);
+                let _ = self.map.hwnd().UpdateWindow();
+                self.map_path(at, relative)
+            }
+            hit => hit,
+        }
     }
 
     fn map_path(
         &self,
         at: w::POINT,
         relative: fn(&[treemap::Tile], usize) -> Option<Vec<usize>>,
-    ) -> Option<Vec<usize>> {
-        let ui = self.ui.try_borrow().ok()?;
-        let tiles = &ui.cache.as_ref()?.view.tiles;
-        let index = treemap::hit(tiles, at.x as f32, at.y as f32)?;
-        let relative = relative(tiles, index)?;
-        let session = self.session.try_borrow().ok()?;
+    ) -> MapHit {
+        let Ok(ui) = self.ui.try_borrow() else {
+            return MapHit::Unavailable;
+        };
+        let Ok(session) = self.session.try_borrow() else {
+            return MapHit::Unavailable;
+        };
+        let Ok(rc) = self.map.hwnd().GetClientRect() else {
+            return MapHit::Unavailable;
+        };
+        let (Ok(width), Ok(height)) = (u32::try_from(rc.right), u32::try_from(rc.bottom)) else {
+            return MapHit::Unavailable;
+        };
+        if width == 0 || height == 0 {
+            return MapHit::Unavailable;
+        }
+        let classic = session.settings.classic_font;
+        let line = if classic {
+            ui.line_classic
+        } else {
+            ui.line_modern
+        };
+        let Some(key) = session.view_key(width, height, ui.scale(), line) else {
+            return MapHit::Unavailable;
+        };
+        let free_total = session.free_space_drive().map(|drive| drive.total_bytes);
+        let Some(cache) = ui.cache.as_ref() else {
+            return MapHit::Stale;
+        };
+        // Never map coordinates against a stale cached layout from a previous
+        // generation, zoom, resize, or display setting.
+        if cache.view.key != key || cache.classic_font != classic || cache.free_total != free_total
+        {
+            return MapHit::Stale;
+        }
+        let tiles = &cache.view.tiles;
+        let Some(index) = treemap::hit(tiles, at.x as f32, at.y as f32) else {
+            return MapHit::Miss;
+        };
+        let Some(relative) = relative(tiles, index) else {
+            return MapHit::Miss;
+        };
         let mut path = session.zoom().to_vec();
         path.extend(relative);
-        Some(path)
+        MapHit::Hit(path)
     }
 
-    /// Whole wheel notches: up zooms one level toward the tile at `at`,
-    /// down zooms out one level.
-    fn wheel(&self, delta: i32, at: Option<w::POINT>) {
-        let notches = {
+    fn reset_wheel(&self) {
+        if let Ok(mut ui) = self.ui.try_borrow_mut() {
+            ui.wheel.reset();
+        }
+        let _ = self.map.hwnd().KillTimer(WHEEL_ANCHOR_TIMER);
+    }
+
+    /// Clear any active wheel/pinch gesture state when the pointer moves to a
+    /// different screen position over any Topos window or child control.
+    fn note_pointer_move(&self, ctrl: &w::HWND, at: w::POINT) -> bool {
+        let screen_pos = ctrl.ClientToScreen(at).ok().map(|pt| (pt.x, pt.y));
+        let cleared = {
+            let Ok(mut ui) = self.ui.try_borrow_mut() else {
+                return false;
+            };
+            ui.wheel.pos != screen_pos && ui.wheel.end_gesture()
+        };
+        if cleared {
+            let _ = self.map.hwnd().KillTimer(WHEEL_ANCHOR_TIMER);
+        }
+        cleared
+    }
+
+    /// Clear any active wheel/pinch gesture state when the pointer leaves an
+    /// off-map control or the window client area, so leaving and returning to
+    /// the exact same pixel starts fresh.
+    fn note_pointer_leave(&self) {
+        let cleared = self
+            .ui
+            .try_borrow_mut()
+            .is_ok_and(|mut ui| ui.wheel.end_gesture());
+        if cleared {
+            let _ = self.map.hwnd().KillTimer(WHEEL_ANCHOR_TIMER);
+        }
+    }
+
+    /// Peek the next queued wheel message (without removing it) so we can read
+    /// its exact `MSG.time` when `winsafe`'s message loop dispatches it.
+    fn peek_next_wheel(&self) {
+        let mut best: Option<(co::WM, usize, isize, u32)> = None;
+        for wm in [co::WM::MOUSEWHEEL, co::WM::POINTERWHEEL] {
+            let mut msg = w::MSG::default();
+            if w::PeekMessage(
+                &mut msg,
+                None,
+                wm.raw(),
+                wm.raw(),
+                co::PM::NOREMOVE | co::PM::NOYIELD,
+            ) {
+                let candidate = (msg.message, msg.wParam, msg.lParam, msg.time);
+                let earlier = best.is_none_or(|(_, _, _, best_time)| {
+                    candidate.3.wrapping_sub(best_time) >= 0x8000_0000
+                });
+                if earlier {
+                    best = Some(candidate);
+                }
+            }
+        }
+        if let Ok(mut ui) = self.ui.try_borrow_mut() {
+            ui.wheel.peeked = best;
+            if best.is_none() {
+                ui.wheel.queue_empty_tick = Some(w::GetTickCount64() as u32);
+            }
+        }
+    }
+
+    /// Discard buffered wheel remainder that pushes into an already-reached
+    /// zoom limit (evaluating the current packet's gesture state directly,
+    /// without letting synchronous repaint duration expire it). For an
+    /// unanchored positive fractional gesture, also anchors the target folder
+    /// (or the current folder as a reached anchor over a file/free space) so a
+    /// subsequent relayout before the full notch cannot shift the destination.
+    /// Returns whether a new anchor was saved.
+    fn discard_wheel_overscroll(&self, at: Option<w::POINT>) -> bool {
+        let probe = {
+            let (Ok(session), Ok(mut ui)) = (self.session.try_borrow(), self.ui.try_borrow_mut())
+            else {
+                return false;
+            };
+            if ui.wheel.delta > 0 {
+                let generation = session.generation();
+                if ui
+                    .wheel
+                    .generation
+                    .is_some_and(|gesture_gen| gesture_gen != generation)
+                {
+                    ui.wheel.clear_remainder();
+                    return false;
+                }
+                match session.wheel_zoom_target() {
+                    WheelZoomTarget::SelectedStep(_) => None,
+                    WheelZoomTarget::SelectedReached => {
+                        ui.wheel.clear_remainder();
+                        None
+                    }
+                    WheelZoomTarget::Unselected => {
+                        if let Some(anchor) = ui.wheel.target.as_deref() {
+                            if !(anchor.len() > session.zoom().len()
+                                && anchor.starts_with(session.zoom()))
+                            {
+                                ui.wheel.clear_remainder();
+                            }
+                            None
+                        } else {
+                            // No anchor yet (e.g. a sub-notch packet before the
+                            // first full notch): resolve `at` and save an anchor
+                            // immediately (deeper folder if usable, or current
+                            // zoom as a reached anchor over a file/free space).
+                            Some((generation, session.zoom().to_vec()))
+                        }
+                    }
+                }
+            } else if ui.wheel.delta < 0 && session.zoom().is_empty() {
+                ui.wheel.clear_remainder();
+                None
+            } else {
+                None
+            }
+        };
+        let Some((generation, zoom)) = probe else {
+            return false;
+        };
+        let resolved = at.and_then(|pt| match self.folder_at(pt) {
+            MapHit::Hit(folder) => Some((folder.len() > zoom.len(), folder)),
+            MapHit::Miss => Some((false, zoom)),
+            MapHit::Stale | MapHit::Unavailable => None,
+        });
+        let (Ok(session), Ok(mut ui)) = (self.session.try_borrow(), self.ui.try_borrow_mut())
+        else {
+            return false;
+        };
+        match resolved {
+            Some((deeper, folder))
+                if session.generation() == generation
+                    && ui.wheel.generation == Some(generation)
+                    && ui.wheel.delta > 0 =>
+            {
+                ui.wheel.target = Some(folder);
+                if !deeper {
+                    ui.wheel.clear_remainder();
+                }
+                true
+            }
+            _ => {
+                if ui.wheel.delta > 0 {
+                    ui.wheel.clear_remainder();
+                }
+                false
+            }
+        }
+    }
+
+    fn refresh_hover_hint(&self) {
+        let changed = {
+            let (Ok(session), Ok(mut ui)) = (self.session.try_borrow(), self.ui.try_borrow_mut())
+            else {
+                return;
+            };
+            // Only replace the status hint when the map owns it, preserving
+            // breadcrumb hints when keyboard shortcuts fire with the pointer
+            // over the breadcrumb bar.
+            if ui.crumb_hover.is_some() || ui.mouse.is_none() {
+                return;
+            }
+            let open = ui.hover.and_then(|index| {
+                let tiles = &ui.cache.as_ref()?.view.tiles;
+                treemap::folder_of(tiles, index)
+            });
+            let hint = map_zoom_hint(&session, &ui, open.as_deref());
+            let changed = ui.hint != hint;
+            ui.hint = hint;
+            changed
+        };
+        if changed {
+            let _ = self.status.hwnd().InvalidateRect(None, false);
+        }
+    }
+
+    fn refresh_crumb_hover(&self, screen: w::POINT) {
+        let crumb_pt = self.crumbs.hwnd().ScreenToClient(screen).ok().filter(|pt| {
+            self.crumbs
+                .hwnd()
+                .GetClientRect()
+                .is_ok_and(|rc| pt.x >= 0 && pt.y >= 0 && pt.x < rc.right && pt.y < rc.bottom)
+        });
+        let (hover_changed, hint_changed) = {
             let Ok(mut ui) = self.ui.try_borrow_mut() else {
                 return;
             };
-            ui.wheel += delta;
-            let notches = ui.wheel / WHEEL_NOTCH;
-            ui.wheel -= notches * WHEEL_NOTCH;
-            notches
-        };
-        for _ in 0..notches.unsigned_abs() {
-            if notches > 0 {
-                let Some(path) = at.and_then(|at| self.folder_at(at)) else {
-                    break;
-                };
-                if let Ok(mut session) = self.session.try_borrow_mut() {
-                    let relative = path[session.zoom().len().min(path.len())..].to_vec();
-                    session.zoom_toward(&relative);
-                }
-            } else if let Ok(mut session) = self.session.try_borrow_mut() {
-                session.zoom_out();
+            let hover = crumb_pt.and_then(|pt| crumb_at(&ui.crumbs, pt));
+            let hover_changed = hover != ui.crumb_hover;
+            let was_hovering = ui.crumb_hover.is_some();
+            ui.crumb_hover = hover;
+            if !was_hovering && hover.is_none() {
+                return;
             }
-            // Lay the new level out before the next notch looks at it.
-            self.refresh();
-            let _ = self.map.hwnd().UpdateWindow();
+            let crumb = hover.and_then(|index| ui.crumbs.get(index).map(|c| c.1.clone()));
+            let hint = crumb.and_then(|crumb| self.crumb_hint(&crumb));
+            let hint_changed = ui.hint != hint;
+            ui.hint = hint;
+            (hover_changed, hint_changed)
+        };
+        if hover_changed {
+            let _ = self.crumbs.hwnd().InvalidateRect(None, false);
         }
-        if let Some(at) = at {
-            self.map_mouse_move(at);
+        if hover_changed || hint_changed {
+            let _ = self.status.hwnd().InvalidateRect(None, false);
         }
     }
 
+    fn handle_mouse_wheel(&self, wparam: usize, lparam: isize) {
+        let delta = i32::from((wparam >> 16) as u16 as i16);
+        let is_pinch = (wparam & usize::from(co::MK::CONTROL.raw())) != 0;
+        self.dispatch_wheel(co::WM::MOUSEWHEEL, wparam, delta, lparam, is_pinch, false);
+    }
+
+    fn handle_pointer_wheel(&self, wparam: usize, lparam: isize) {
+        let delta = i32::from((wparam >> 16) as u16 as i16);
+        let (is_pinch, _) = w::GetKeyState(co::VK::CONTROL);
+        self.dispatch_wheel(co::WM::POINTERWHEEL, wparam, delta, lparam, is_pinch, true);
+    }
+
+    fn dispatch_wheel(
+        &self,
+        msg: co::WM,
+        wparam: usize,
+        delta: i32,
+        lparam: isize,
+        is_pinch: bool,
+        force_continuous: bool,
+    ) {
+        let msg_tick = self
+            .ui
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut ui| {
+                ui.wheel
+                    .peeked
+                    .take()
+                    .filter(|&(m, wp, lp, _)| m == msg && wp == wparam && lp == lparam)
+                    .map(|(_, _, _, time)| WheelTick::Queued(time))
+            })
+            .unwrap_or_else(|| WheelTick::Dispatched(w::GetTickCount64() as u32));
+        if delta == 0 {
+            self.peek_next_wheel();
+            return;
+        }
+        let screen = w::POINT::with(
+            i32::from(lparam as u16 as i16),
+            i32::from((lparam >> 16) as u16 as i16),
+        );
+        // Ignore wheel events that originate while the pointer is outside
+        // Topos or over another window covering Topos (including visible
+        // disabled windows that `WindowFromPoint` skips).
+        let top = self.wnd.hwnd();
+        let belongs_to_topos =
+            w::HWND::WindowFromPoint(screen).is_some_and(|hwnd| hwnd == *top || top.IsChild(&hwnd));
+        if !belongs_to_topos || covered_by_disabled_window(top, screen) {
+            self.peek_next_wheel();
+            return;
+        }
+        let in_window =
+            self.wnd
+                .hwnd()
+                .ScreenToClient(screen)
+                .ok()
+                .is_some_and(|pt| {
+                    self.wnd.hwnd().GetClientRect().is_ok_and(|rc| {
+                        pt.x >= 0 && pt.y >= 0 && pt.x < rc.right && pt.y < rc.bottom
+                    })
+                });
+        if !in_window {
+            self.peek_next_wheel();
+            return;
+        }
+        let at = self.map.hwnd().ScreenToClient(screen).ok().filter(|pt| {
+            self.map
+                .hwnd()
+                .GetClientRect()
+                .is_ok_and(|rc| pt.x >= 0 && pt.y >= 0 && pt.x < rc.right && pt.y < rc.bottom)
+        });
+        self.wheel(delta, at, screen, msg_tick, is_pinch, force_continuous);
+    }
+
+    /// Whole wheel notches (and Precision Touchpad scroll / pinch gestures):
+    /// up zooms strictly into the selected item when one is selected on the
+    /// current view (stopping once reached), or toward the folder anchored at
+    /// `at` when nothing is selected; down zooms out one level.
+    fn wheel(
+        &self,
+        delta: i32,
+        at: Option<w::POINT>,
+        screen: w::POINT,
+        msg_tick: WheelTick,
+        is_pinch: bool,
+        force_continuous: bool,
+    ) {
+        let current_generation = self
+            .session
+            .try_borrow()
+            .ok()
+            .map(|session| session.generation());
+        let (notches, anchor_cleared) = {
+            let Ok(mut ui) = self.ui.try_borrow_mut() else {
+                return;
+            };
+            let wheel = &mut ui.wheel;
+            // Never carry buffered fractional wheel deltas across a rescan.
+            if wheel.delta != 0 && wheel.remainder_generation != current_generation {
+                wheel.clear_remainder();
+            }
+            let idle = wheel.anchor_idle();
+            let active = match wheel.at {
+                None => false,
+                Some(prev_at) => {
+                    let wall_gap = prev_at.elapsed();
+                    if wall_gap > Duration::from_secs(60) {
+                        false
+                    } else if let Some(prev_tick) = wheel.tick {
+                        wheel_tick_within_idle(prev_tick, msg_tick, idle, wheel.queue_empty_tick)
+                    } else {
+                        wall_gap <= idle
+                    }
+                }
+            };
+            let mode_switched = active && wheel.pinch != is_pinch;
+            let mut anchor_cleared = false;
+            if !active || mode_switched {
+                // Expire any gesture state across pauses or mode switches.
+                // Expire fractional pinch movement across pauses too, while
+                // letting slow unmodified high-res wheels accumulate on the
+                // same scan generation (resetting only if direction reversed).
+                let cleared_target = wheel.target.take().is_some();
+                let cleared_gen = wheel.generation.take().is_some();
+                anchor_cleared = cleared_target || cleared_gen;
+                wheel.pos = None;
+                let reversed = (wheel.delta > 0 && delta < 0) || (wheel.delta < 0 && delta > 0);
+                if mode_switched || wheel.pinch || is_pinch || reversed {
+                    wheel.clear_remainder();
+                }
+                wheel.continuous = force_continuous || is_pinch || delta.abs() < WHEEL_NOTCH;
+                wheel.pinch = is_pinch;
+            } else {
+                // Keep a continuous high-res / touchpad stream in continuous
+                // mode even if a fast packet exceeds a single notch.
+                wheel.continuous |= force_continuous || is_pinch || delta.abs() < WHEEL_NOTCH;
+            }
+            let screen_pos = (screen.x, screen.y);
+            if wheel.pos.is_some_and(|pos| pos != screen_pos) {
+                let cleared_target = wheel.target.take().is_some();
+                let cleared_gen = wheel.generation.take().is_some();
+                if wheel.pinch || is_pinch {
+                    wheel.clear_remainder();
+                }
+                if cleared_target || cleared_gen {
+                    anchor_cleared = true;
+                }
+            }
+            wheel.pos = Some(screen_pos);
+            if wheel.generation.is_none() {
+                wheel.generation = current_generation;
+            }
+            wheel.tick = Some(msg_tick);
+            wheel.at = Some(Instant::now());
+            wheel.delta = wheel.delta.saturating_add(delta);
+            let notches = wheel.delta / WHEEL_NOTCH;
+            wheel.delta -= notches * WHEEL_NOTCH;
+            wheel.remainder_generation = (wheel.delta != 0).then_some(current_generation).flatten();
+            (notches, anchor_cleared)
+        };
+        let mut did_zoom = false;
+        if notches != 0 {
+            if notches < 0
+                && let Ok(mut ui) = self.ui.try_borrow_mut()
+            {
+                ui.wheel.target = None;
+            }
+            for _ in 0..notches.unsigned_abs() {
+                let zoomed =
+                    if notches > 0 {
+                        let target_mode = self
+                            .session
+                            .try_borrow()
+                            .ok()
+                            .map(|session| (session.generation(), session.wheel_zoom_target()));
+                        let Some((generation, mode)) = target_mode else {
+                            break;
+                        };
+                        // A rescan finished during this gesture (whether it started
+                        // selected or unselected, or replaced a selected file with
+                        // a same-named folder): stop zooming in until a new gesture
+                        // starts or the pointer moves.
+                        let gesture_stale = self.ui.try_borrow().ok().is_some_and(|ui| {
+                            ui.wheel
+                                .generation
+                                .is_some_and(|gesture_gen| gesture_gen != generation)
+                        });
+                        if gesture_stale {
+                            false
+                        } else {
+                            match mode {
+                                WheelZoomTarget::SelectedStep(_) => {
+                                    if let Ok(mut ui) = self.ui.try_borrow_mut() {
+                                        ui.wheel.target = None;
+                                    }
+                                    self.session
+                                        .try_borrow_mut()
+                                        .is_ok_and(|mut session| session.zoom_wheel_in(None))
+                                }
+                                WheelZoomTarget::SelectedReached => {
+                                    if let Ok(mut ui) = self.ui.try_borrow_mut() {
+                                        ui.wheel.target = None;
+                                    }
+                                    false
+                                }
+                                WheelZoomTarget::Unselected => {
+                                    let existing = self
+                                        .ui
+                                        .try_borrow()
+                                        .ok()
+                                        .and_then(|ui| ui.wheel.target.clone());
+                                    let folder = existing.or_else(|| {
+                                        let pt = at?;
+                                        match self.folder_at(pt) {
+                                            MapHit::Hit(found) => {
+                                                if let Ok(mut ui) = self.ui.try_borrow_mut() {
+                                                    ui.wheel.target = Some(found.clone());
+                                                }
+                                                Some(found)
+                                            }
+                                            MapHit::Miss => {
+                                                let zoom = self
+                                                    .session
+                                                    .try_borrow()
+                                                    .ok()
+                                                    .map(|session| session.zoom().to_vec())?;
+                                                if let Ok(mut ui) = self.ui.try_borrow_mut() {
+                                                    ui.wheel.target = Some(zoom);
+                                                }
+                                                None
+                                            }
+                                            MapHit::Stale | MapHit::Unavailable => None,
+                                        }
+                                    });
+                                    match folder {
+                                        Some(folder) => self.session.try_borrow_mut().is_ok_and(
+                                            |mut session| session.zoom_wheel_in(Some(&folder)),
+                                        ),
+                                        None => false,
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.session.try_borrow_mut().is_ok_and(|mut session| {
+                            let before = session.zoom().len();
+                            session.zoom_out();
+                            session.zoom().len() != before
+                        })
+                    };
+                if !zoomed {
+                    if let Ok(mut ui) = self.ui.try_borrow_mut() {
+                        ui.wheel.clear_remainder();
+                    }
+                    break;
+                }
+                did_zoom = true;
+                // Lay the new level out before the next notch looks at it.
+                self.refresh();
+                let _ = self.map.hwnd().UpdateWindow();
+            }
+        }
+        let did_anchor = self.discard_wheel_overscroll(at);
+        let timer_ms = self.ui.try_borrow_mut().ok().and_then(|mut ui| {
+            // Stamp `wheel.at` after any synchronous repaint so repaint latency
+            // never eats into the gesture's idle window.
+            ui.wheel.at = Some(Instant::now());
+            if ui.wheel.delta == 0 {
+                ui.wheel.remainder_generation = None;
+            }
+            let has_gesture_state =
+                ui.wheel.target.is_some() || ui.wheel.generation.is_some() || ui.wheel.pinch;
+            has_gesture_state
+                .then(|| u32::try_from(ui.wheel.anchor_idle().as_millis()).unwrap_or(400) + 16)
+        });
+        match timer_ms {
+            Some(ms) => {
+                let _ = self.map.hwnd().SetTimer(WHEEL_ANCHOR_TIMER, ms, None);
+            }
+            None => {
+                let _ = self.map.hwnd().KillTimer(WHEEL_ANCHOR_TIMER);
+            }
+        }
+        if let Some(at) = at {
+            if notches != 0 || anchor_cleared || did_anchor {
+                self.update_map_hover(at, false);
+            }
+        } else if did_zoom {
+            let _ = self.crumbs.hwnd().UpdateWindow();
+            self.refresh_crumb_hover(screen);
+        }
+        self.peek_next_wheel();
+    }
+
     fn select_at(&self, at: w::POINT) {
-        let path = self.node_at(at);
+        let path = match self.node_at(at) {
+            MapHit::Hit(path) => Some(path),
+            MapHit::Miss => None,
+            MapHit::Stale | MapHit::Unavailable => return,
+        };
         if let Ok(mut session) = self.session.try_borrow_mut() {
             session.select(path);
         }
+        self.reset_wheel();
         self.refresh();
+        self.refresh_hover_hint();
     }
 
     /// Double-click: a folder zooms in; a file or a group of small files
     /// zooms to the folder holding it. Back returns.
     fn zoom_at(&self, at: w::POINT) {
-        let Some(path) = self.folder_at(at) else {
+        let MapHit::Hit(path) = self.folder_at(at) else {
             return;
         };
         if let Ok(mut session) = self.session.try_borrow_mut()
@@ -1162,8 +2145,9 @@ impl App {
         {
             session.zoom_to(path);
         }
+        self.reset_wheel();
         self.refresh();
-        self.map_mouse_move(at);
+        self.update_map_hover(at, false);
     }
 
     fn map_key(&self, key: co::VK) {
@@ -1179,19 +2163,25 @@ impl App {
             co::VK::F5 => {
                 if let Ok(mut session) = self.session.try_borrow_mut() {
                     session.reload();
+                    session.refresh_drives();
                 }
+                self.reset_wheel();
                 self.ensure_polling();
                 self.refresh();
+                self.refresh_hover_hint();
             }
             co::VK::ESCAPE => {
+                let (shift, _) = w::GetKeyState(co::VK::SHIFT);
                 if let Ok(mut session) = self.session.try_borrow_mut() {
-                    if session.is_scanning() {
+                    if !shift && session.is_scanning() {
                         session.stop_scan();
                     } else {
                         session.select(None);
                     }
                 }
+                self.reset_wheel();
                 self.refresh();
+                self.refresh_hover_hint();
             }
             _ => {}
         }
@@ -1227,6 +2217,7 @@ impl App {
                 (0, "", false, None),
                 (CMD_ZOOM_IN, "Zoom In", can_in, None),
                 (CMD_ZOOM_OUT, "Zoom Out", can_out, None),
+                (CMD_CLEAR_SELECT, "Clear Selection", selected, None),
                 (0, "", false, None),
                 (CMD_DELETE, "Delete to Recycle Bin…", can_delete, None),
             ],
@@ -1236,12 +2227,24 @@ impl App {
             Some(CMD_REVEAL) => self.open_selected(true),
             Some(CMD_ZOOM_IN) => self.run_tool(Tool::ZoomIn),
             Some(CMD_ZOOM_OUT) => self.run_tool(Tool::ZoomOut),
+            Some(CMD_CLEAR_SELECT) => {
+                if let Ok(mut session) = self.session.try_borrow_mut() {
+                    session.select(None);
+                }
+                self.reset_wheel();
+                self.refresh();
+                self.refresh_hover_hint();
+            }
             Some(CMD_DELETE) => self.delete(),
             _ => {}
         }
+        self.peek_next_wheel();
     }
 
-    fn map_mouse_move(&self, at: w::POINT) {
+    fn update_map_hover(&self, at: w::POINT, pointer_moved: bool) {
+        if pointer_moved {
+            self.note_pointer_move(self.map.hwnd(), at);
+        }
         let Ok(mut ui) = self.ui.try_borrow_mut() else {
             return;
         };
@@ -1253,46 +2256,61 @@ impl App {
             .cache
             .as_ref()
             .and_then(|cache| treemap::hit(&cache.view.tiles, at.x as f32, at.y as f32));
-        if hover != ui.hover {
+        let open = hover.and_then(|index| {
+            let tiles = &ui.cache.as_ref()?.view.tiles;
+            treemap::folder_of(tiles, index)
+        });
+        let hint = match self.session.try_borrow() {
+            Ok(session) => map_zoom_hint(&session, &ui, open.as_deref()),
+            Err(_) => ui.hint.clone(),
+        };
+        let hover_changed = hover != ui.hover;
+        let hint_changed = ui.hint != hint;
+        if hover_changed {
             ui.hover = hover;
             ui.tip = None;
             // What a double-click here would open: outlined on the map and
             // named in the status row.
-            let open = hover.and_then(|index| {
-                let tiles = &ui.cache.as_ref()?.view.tiles;
-                treemap::folder_of(tiles, index)
-            });
             ui.target = open.as_ref().and_then(|open| {
                 let tiles = &ui.cache.as_ref()?.view.tiles;
                 treemap::find(tiles, open)
             });
-            ui.hint = open.and_then(|open| {
-                let session = self.session.try_borrow().ok()?;
-                session.zoom_hint(&open)
-            });
-            drop(ui);
-            let hwnd = self.map.hwnd();
+        }
+        ui.hint = hint;
+        drop(ui);
+        let hwnd = self.map.hwnd();
+        if hover_changed {
             let _ = hwnd.KillTimer(TIP_TIMER);
             if hover.is_some() {
                 let _ = hwnd.SetTimer(TIP_TIMER, TIP_DELAY_MS, None);
             }
             let _ = hwnd.InvalidateRect(None, false);
+        }
+        if hover_changed || hint_changed {
             let _ = self.status.hwnd().InvalidateRect(None, false);
         }
     }
 
     fn paint_map(&self) {
-        let hwnd = self.map.hwnd();
-        let Ok(hdc) = hwnd.BeginPaint() else {
-            return;
+        let hint_changed = {
+            let hwnd = self.map.hwnd();
+            let Ok(hdc) = hwnd.BeginPaint() else {
+                return;
+            };
+            // Borrowed elsewhere means a dialog or menu loop is painting under
+            // a command; the command refreshes the map when it finishes.
+            let (Ok(session), Ok(mut ui)) = (self.session.try_borrow(), self.ui.try_borrow_mut())
+            else {
+                return;
+            };
+            paint_map(&hdc, hwnd, &session, &mut ui).unwrap_or(false)
         };
-        // Borrowed elsewhere means a dialog or menu loop is painting under
-        // a command; the command refreshes the map when it finishes.
-        let (Ok(session), Ok(mut ui)) = (self.session.try_borrow(), self.ui.try_borrow_mut())
-        else {
-            return;
-        };
-        let _ = paint_map(&hdc, hwnd, &session, &mut ui);
+        if hint_changed {
+            let _ = self.status.hwnd().InvalidateRect(None, false);
+        }
+        // Peek only after `EndPaint` so `PeekMessage` cannot dispatch sent
+        // messages inside `BeginPaint`/`EndPaint`.
+        self.peek_next_wheel();
     }
 
     // ---- toolbar -------------------------------------------------------
@@ -1305,6 +2323,7 @@ impl App {
         });
         let app = self.clone();
         self.tools.on().wm_mouse_move(move |p| {
+            app.note_pointer_move(app.tools.hwnd(), p.coords);
             let Ok(mut ui) = app.ui.try_borrow_mut() else {
                 return Ok(());
             };
@@ -1325,6 +2344,7 @@ impl App {
                 ui.tools_tracking = false;
                 ui.pointer = Pointer::default();
             }
+            app.note_pointer_leave();
             let _ = app.tools.hwnd().InvalidateRect(None, false);
             Ok(())
         });
@@ -1393,6 +2413,7 @@ impl App {
         });
         let app = self.clone();
         self.crumbs.on().wm_mouse_move(move |p| {
+            app.note_pointer_move(app.crumbs.hwnd(), p.coords);
             let Ok(mut ui) = app.ui.try_borrow_mut() else {
                 return Ok(());
             };
@@ -1420,6 +2441,7 @@ impl App {
                 ui.crumb_pressed = None;
                 ui.hint = None;
             }
+            app.note_pointer_leave();
             let _ = app.crumbs.hwnd().InvalidateRect(None, false);
             let _ = app.status.hwnd().InvalidateRect(None, false);
             Ok(())
@@ -1448,7 +2470,9 @@ impl App {
                     if let Ok(mut session) = app.session.try_borrow_mut() {
                         session.zoom_to(path);
                     }
+                    app.reset_wheel();
                     app.refresh();
+                    app.refresh_hover_hint();
                 }
                 None => {}
             }
@@ -1513,7 +2537,8 @@ impl App {
             Ok(())
         });
         let app = self.clone();
-        self.drives.on().wm_mouse_move(move |_| {
+        self.drives.on().wm_mouse_move(move |p| {
+            app.note_pointer_move(app.drives.hwnd(), p.coords);
             let Ok(mut ui) = app.ui.try_borrow_mut() else {
                 return Ok(());
             };
@@ -1533,6 +2558,7 @@ impl App {
                 ui.drives_tracking = false;
                 ui.drives_hover = false;
             }
+            app.note_pointer_leave();
             let _ = app.drives.hwnd().InvalidateRect(None, false);
             Ok(())
         });
@@ -1607,6 +2633,24 @@ impl App {
         let app = self.clone();
         self.status.on().wm_paint(move || {
             app.paint_status();
+            Ok(())
+        });
+        let app = self.clone();
+        self.status.on().wm_mouse_move(move |p| {
+            if let Ok(mut ui) = app.ui.try_borrow_mut()
+                && !ui.status_tracking
+            {
+                ui.status_tracking = track_leave(app.wnd.hwnd(), app.status.ctrl_id());
+            }
+            app.note_pointer_move(app.status.hwnd(), p.coords);
+            Ok(())
+        });
+        let app = self.clone();
+        self.status.on().wm_mouse_leave(move || {
+            if let Ok(mut ui) = app.ui.try_borrow_mut() {
+                ui.status_tracking = false;
+            }
+            app.note_pointer_leave();
             Ok(())
         });
     }
@@ -1783,16 +2827,22 @@ fn drive_field(client: w::RECT, ui: &Ui) -> w::RECT {
     }
 }
 
+/// Ask for a `WM_MOUSELEAVE` when the pointer leaves `hwnd`. Returns whether
+/// tracking started.
+fn track_leave_hwnd(hwnd: w::HWND) -> bool {
+    let mut tme = w::TRACKMOUSEEVENT::default();
+    tme.dwFlags = co::TME::LEAVE;
+    tme.hwndTrack = hwnd;
+    w::TrackMouseEvent(&mut tme).is_ok()
+}
+
 /// Ask for a `WM_MOUSELEAVE` when the pointer leaves the child `ctrl_id` of
 /// `parent`. Returns whether tracking started.
 fn track_leave(parent: &w::HWND, ctrl_id: u16) -> bool {
     let Ok(hwnd) = parent.GetDlgItem(ctrl_id) else {
         return false;
     };
-    let mut tme = w::TRACKMOUSEEVENT::default();
-    tme.dwFlags = co::TME::LEAVE;
-    tme.hwndTrack = hwnd;
-    w::TrackMouseEvent(&mut tme).is_ok()
+    track_leave_hwnd(hwnd)
 }
 
 /// Show a popup menu at `at` (client coordinates of `hwnd`) and return the
@@ -2044,17 +3094,329 @@ fn draw_legend(dc: &w::HDC, rc: w::RECT, used: i32, ui: &Ui) {
     }
 }
 
+enum FolderMountCheck {
+    Mounted,
+    NotMounted,
+    Failed,
+}
+
+fn resolve_volume_identity(path: &Path) -> Option<(String, u32)> {
+    let mount = w::GetVolumePathName(&path.to_string_lossy()).ok()?;
+    let mut serial = 0_u32;
+    w::GetVolumeInformation(Some(&mount), None, Some(&mut serial), None, None, None).ok()?;
+    Some((mount, serial))
+}
+
+fn check_folder_mount(mount: &str) -> FolderMountCheck {
+    match w::GetDriveType(Some(mount)) {
+        co::DRIVE::FIXED | co::DRIVE::REMOVABLE => {}
+        co::DRIVE::UNKNOWN => return FolderMountCheck::Failed,
+        _ => return FolderMountCheck::NotMounted,
+    }
+    match w::GetVolumePathName(mount) {
+        Ok(vol) => {
+            if topos::session::mounts_equal(
+                vol.trim_end_matches('\\'),
+                mount.trim_end_matches('\\'),
+            ) {
+                FolderMountCheck::Mounted
+            } else {
+                FolderMountCheck::NotMounted
+            }
+        }
+        Err(co::ERROR::FILENAME_EXCED_RANGE) => FolderMountCheck::Failed,
+        Err(
+            co::ERROR::FILE_NOT_FOUND
+            | co::ERROR::PATH_NOT_FOUND
+            | co::ERROR::NOT_READY
+            | co::ERROR::NO_MEDIA_IN_DRIVE
+            | co::ERROR::DEVICE_NOT_CONNECTED
+            | co::ERROR::INVALID_DRIVE
+            | co::ERROR::BAD_UNIT,
+        ) => FolderMountCheck::NotMounted,
+        Err(_) => FolderMountCheck::Failed,
+    }
+}
+
+/// Query one drive's total and free bytes directly via `GetDiskFreeSpaceEx` on
+/// a background worker, touching only that volume. For non-letter NTFS folder
+/// mounts, validates off-thread that the directory is still a volume mount
+/// point before querying free space so an unmounted folder never reports its
+/// parent volume's capacity. Distinguishes confirmed media removal / unmounted
+/// paths (`Unavailable`) from transient or permission errors (`Failed`).
+fn probe_mount_space(mount: &str) -> MountProbeResult {
+    if !is_drive_letter_root(mount) {
+        match check_folder_mount(mount) {
+            FolderMountCheck::Mounted => {}
+            FolderMountCheck::NotMounted => return MountProbeResult::Unavailable,
+            FolderMountCheck::Failed => return MountProbeResult::Failed,
+        }
+    }
+    let mut total_bytes = 0;
+    let mut free_bytes = 0;
+    match w::GetDiskFreeSpaceEx(
+        Some(mount),
+        None,
+        Some(&mut total_bytes),
+        Some(&mut free_bytes),
+    ) {
+        Ok(()) if total_bytes > 0 => {
+            let mut serial = 0_u32;
+            let volume_id = match w::GetVolumeInformation(
+                Some(mount),
+                None,
+                Some(&mut serial),
+                None,
+                None,
+                None,
+            ) {
+                Ok(()) => Some(serial),
+                Err(
+                    co::ERROR::NOT_READY
+                    | co::ERROR::NO_MEDIA_IN_DRIVE
+                    | co::ERROR::DEVICE_NOT_CONNECTED
+                    | co::ERROR::PATH_NOT_FOUND
+                    | co::ERROR::INVALID_DRIVE
+                    | co::ERROR::BAD_UNIT
+                    | co::ERROR::UNRECOGNIZED_MEDIA,
+                ) => return MountProbeResult::Unavailable,
+                Err(_) => None,
+            };
+            MountProbeResult::Available {
+                drive: scanner::DriveInfo {
+                    mount: mount.to_owned(),
+                    total_bytes,
+                    free_bytes,
+                },
+                volume_id,
+            }
+        }
+        Ok(()) => MountProbeResult::Failed,
+        Err(
+            co::ERROR::NOT_READY
+            | co::ERROR::NO_MEDIA_IN_DRIVE
+            | co::ERROR::DEVICE_NOT_CONNECTED
+            | co::ERROR::PATH_NOT_FOUND
+            | co::ERROR::INVALID_DRIVE
+            | co::ERROR::BAD_UNIT
+            | co::ERROR::UNRECOGNIZED_MEDIA,
+        ) => MountProbeResult::Unavailable,
+        Err(_) => MountProbeResult::Failed,
+    }
+}
+
+fn is_drive_letter_root(mount: &str) -> bool {
+    let bytes = mount.as_bytes();
+    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+}
+
+/// Discover mounted fixed and removable drive roots using kernel drive metadata
+/// (`GetLogicalDrives` + `GetDriveType`) without calling `GetVolumeInformationW`,
+/// `GetVolumePathName`, or touching volume storage on the UI thread, so a
+/// stalled or transiently unreadable volume never blocks the window thread.
+/// Known non-letter folder mounts are kept here and validated off-thread by
+/// `probe_mount_space`.
+fn discover_mounts(known: &[String]) -> Vec<String> {
+    let mask = w::GetLogicalDrives();
+    if mask == 0 {
+        return known.to_vec();
+    }
+    let mut mounts = Vec::new();
+    for bit in 0..26_u32 {
+        if mask & (1 << bit) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let mount = format!("{letter}:\\");
+        match w::GetDriveType(Some(&mount)) {
+            co::DRIVE::FIXED | co::DRIVE::REMOVABLE => mounts.push(mount),
+            co::DRIVE::UNKNOWN
+                if known
+                    .iter()
+                    .any(|k| topos::session::mounts_equal(k, &mount)) =>
+            {
+                mounts.push(mount);
+            }
+            _ => {}
+        }
+    }
+    for mount in known {
+        if !is_drive_letter_root(mount) && !mounts.contains(mount) {
+            mounts.push(mount.clone());
+        }
+    }
+    mounts.sort();
+    mounts
+}
+
+#[derive(PartialEq, Eq)]
+enum HoverTarget {
+    FreeSpace,
+    Node(Vec<usize>),
+    Group(Vec<usize>),
+}
+
+fn hover_target(tiles: &[treemap::Tile], index: usize) -> Option<HoverTarget> {
+    match tiles.get(index)?.kind {
+        TileKind::FreeSpace => Some(HoverTarget::FreeSpace),
+        TileKind::Group { .. } => Some(HoverTarget::Group(
+            treemap::folder_of(tiles, index).unwrap_or_default(),
+        )),
+        _ => treemap::path_of(tiles, index).map(HoverTarget::Node),
+    }
+}
+
+/// Whether `curr` arrived within `idle` of `prev`, without letting a backwards
+/// jump from a fallback dispatch tick to an earlier queued `MSG.time` falsely
+/// merge two separate gestures stalled in the queue.
+fn wheel_tick_within_idle(
+    prev: WheelTick,
+    curr: WheelTick,
+    idle: Duration,
+    queue_empty_tick: Option<u32>,
+) -> bool {
+    let (prev_ms, curr_ms) = match (prev, curr) {
+        (WheelTick::Queued(a), WheelTick::Queued(b))
+        | (WheelTick::Dispatched(a), WheelTick::Dispatched(b))
+        | (WheelTick::Queued(a), WheelTick::Dispatched(b)) => (a, b),
+        (WheelTick::Dispatched(a), WheelTick::Queued(b)) => {
+            let delta = b.wrapping_sub(a);
+            if delta >= 0x8000_0000 {
+                // `b < a` means packet 2 was already queued before packet 1 was
+                // dispatched; treat them as one gesture only when the queue was
+                // observed empty of wheel messages within `idle` before `b`
+                // (proving `T2 - T1 <= b - empty <= idle`).
+                return queue_empty_tick.is_some_and(|empty| {
+                    let bound = b.wrapping_sub(empty);
+                    bound < 0x8000_0000 && Duration::from_millis(u64::from(bound)) <= idle
+                });
+            }
+            return Duration::from_millis(u64::from(delta)) <= idle;
+        }
+    };
+    let delta_ms = curr_ms.wrapping_sub(prev_ms);
+    let gap = if delta_ms >= 0x8000_0000 {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(u64::from(delta_ms))
+    };
+    gap <= idle
+}
+
+/// Convert a logical screen point (from a wheel message in Topos's system-DPI
+/// coordinate space) into physical screen pixels matching
+/// `DWMWA_EXTENDED_FRAME_BOUNDS` by mapping through the containing monitor's
+/// logical and physical rectangles, without resampling the live cursor.
+fn logical_to_physical_screen(screen: w::POINT) -> Option<w::POINT> {
+    let mon = w::HMONITOR::MonitorFromPoint(screen, co::MONITOR::DEFAULTTONEAREST);
+    let mi = mon.GetMonitorInfo().ok()?;
+    let log_w = i64::from(mi.rcMonitor.right) - i64::from(mi.rcMonitor.left);
+    let log_h = i64::from(mi.rcMonitor.bottom) - i64::from(mi.rcMonitor.top);
+    if log_w <= 0 || log_h <= 0 {
+        return None;
+    }
+    let mut dm = w::DEVMODE::default();
+    if !w::EnumDisplaySettings(
+        Some(&mi.szDevice()),
+        w::GmidxEnum::Enum(co::ENUM_SETTINGS::CURRENT),
+        &mut dm,
+    )
+    .ok()?
+    {
+        return None;
+    }
+    let phys_w = i64::from(dm.dmPelsWidth);
+    let phys_h = i64::from(dm.dmPelsHeight);
+    if phys_w <= 0 || phys_h <= 0 {
+        return None;
+    }
+    let pos = dm.dmPosition();
+    let dx = (i64::from(screen.x) - i64::from(mi.rcMonitor.left)) * phys_w / log_w;
+    let dy = (i64::from(screen.y) - i64::from(mi.rcMonitor.top)) * phys_h / log_h;
+    let x = i32::try_from(i64::from(pos.x) + dx).ok()?;
+    let y = i32::try_from(i64::from(pos.y) + dy).ok()?;
+    Some(w::POINT::with(x, y))
+}
+
+/// Whether a visible, non-cloaked, non-click-through disabled top-level window
+/// covers Topos at `screen`. `WindowFromPoint` skips disabled windows; we first
+/// check `GetDesktopWindow().RealChildWindowFromPoint` as a fast path (if it
+/// hits Topos directly, nothing covers `screen`), and otherwise walk top-level
+/// windows above Topos in Z-order (so a click-through overlay cannot hide a
+/// disabled window beneath it) validating against physical
+/// `DWMWA_EXTENDED_FRAME_BOUNDS` at `screen` and any custom window region.
+fn covered_by_disabled_window(top: &w::HWND, screen: w::POINT) -> bool {
+    if let Some(hit) = w::HWND::GetDesktopWindow().RealChildWindowFromPoint(screen)
+        && (hit == *top || top.IsChild(&hit))
+    {
+        return false;
+    }
+    let phys_screen = logical_to_physical_screen(screen);
+    let mut cur = top.GetWindow(co::GW::HWNDPREV).ok();
+    while let Some(hwnd) = cur {
+        let ex = hwnd.style_ex();
+        let click_through = ex.has(co::WS_EX::LAYERED) && ex.has(co::WS_EX::TRANSPARENT);
+        if hwnd.IsWindowVisible()
+            && !hwnd.IsIconic()
+            && !hwnd.IsWindowEnabled()
+            && !click_through
+            && !hwnd
+                .DwmGetWindowAttribute(co::DWMWA::CLOAKED)
+                .is_ok_and(|attr| attr.unwrap_cloaked().raw() != 0)
+        {
+            let win_rc = hwnd.GetWindowRect().ok();
+            let ext_rc = hwnd
+                .DwmGetWindowAttribute(co::DWMWA::EXTENDED_FRAME_BOUNDS)
+                .ok()
+                .and_then(|attr| match attr {
+                    w::DwmAttr::ExtendedFrameBounds(rc) => Some(rc),
+                    _ => None,
+                });
+            let in_bounds = match (ext_rc, phys_screen) {
+                (Some(rc), Some(pt)) => {
+                    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+                }
+                _ => win_rc.is_some_and(|rc| {
+                    screen.x >= rc.left
+                        && screen.x < rc.right
+                        && screen.y >= rc.top
+                        && screen.y < rc.bottom
+                }),
+            };
+            if in_bounds {
+                let in_region = match (win_rc, w::HRGN::CreateRectRgn(w::RECT::default())) {
+                    (Some(rc), Ok(rgn)) => match hwnd.GetWindowRgn(&rgn) {
+                        Ok(_) => rgn.PtInRegion(screen.x - rc.left, screen.y - rc.top),
+                        Err(_) => true,
+                    },
+                    _ => true,
+                };
+                if in_region {
+                    return true;
+                }
+            }
+        }
+        cur = hwnd.GetWindow(co::GW::HWNDPREV).ok();
+    }
+    false
+}
+
+fn map_zoom_hint(session: &Session, ui: &Ui, open: Option<&[usize]>) -> Option<String> {
+    let anchor = ui.active_wheel_anchor(session.generation());
+    session.zoom_hint_with_anchor(open.unwrap_or(&[]), anchor)
+}
+
 /// Paint the map: the cached tiles and captions, then the selection,
 /// hover outline, and tooltip over them; or the scan progress before a map
-/// exists.
-fn paint_map(hdc: &w::HDC, hwnd: &w::HWND, session: &Session, ui: &mut Ui) -> w::SysResult<()> {
+/// exists. Returns whether the hover status hint changed during a rebuild.
+fn paint_map(hdc: &w::HDC, hwnd: &w::HWND, session: &Session, ui: &mut Ui) -> w::SysResult<bool> {
     let rc = hwnd.GetClientRect()?;
     let (Ok(width), Ok(height)) = (u32::try_from(rc.right), u32::try_from(rc.bottom)) else {
-        return Ok(());
+        return Ok(false);
     };
     if width == 0 || height == 0 {
         ui.map_back_buffer = None;
-        return Ok(());
+        return Ok(false);
     }
     let classic = session.settings.classic_font;
     let line = if classic {
@@ -2063,14 +3425,36 @@ fn paint_map(hdc: &w::HDC, hwnd: &w::HWND, session: &Session, ui: &mut Ui) -> w:
         ui.line_modern
     };
     let key = session.view_key(width, height, ui.scale(), line);
+    let free_total = session.free_space_drive().map(|drive| drive.total_bytes);
     let stale = match (&ui.cache, &key) {
-        (Some(cache), Some(key)) => cache.view.key != *key || cache.classic_font != classic,
+        (Some(cache), Some(key)) => {
+            cache.view.key != *key
+                || cache.classic_font != classic
+                || cache.free_total != free_total
+        }
         _ => true,
     };
+    let mut hint_changed = false;
     if stale {
+        let had_tip = ui.tip.is_some();
+        let prev_hover = ui.cache.as_ref().and_then(|cache| {
+            let target = ui
+                .hover
+                .and_then(|index| hover_target(&cache.view.tiles, index))?;
+            Some((
+                cache.view.key.generation,
+                cache.view.key.zoom.clone(),
+                target,
+            ))
+        });
+        let prev_hint = ui.hint.clone();
         ui.cache = None;
         ui.hover = None;
         ui.tip = None;
+        ui.target = None;
+        if ui.mouse.is_some() {
+            ui.hint = None;
+        }
         if let Some(key) = key
             && let Some((view, frame)) = session.build_view(key)
         {
@@ -2083,14 +3467,36 @@ fn paint_map(hdc: &w::HDC, hwnd: &w::HWND, session: &Session, ui: &mut Ui) -> w:
             };
             draw_captions(hdc, &bitmap, &view, font, ui.palette.caption)?;
             if let Some((x, y)) = ui.mouse {
-                ui.hover = treemap::hit(&view.tiles, x as f32, y as f32);
+                let hover = treemap::hit(&view.tiles, x as f32, y as f32);
+                ui.hover = hover;
+                let open = hover.and_then(|index| treemap::folder_of(&view.tiles, index));
+                ui.target = open
+                    .as_ref()
+                    .and_then(|open| treemap::find(&view.tiles, open));
+                ui.hint = map_zoom_hint(session, ui, open.as_deref());
+                let new_hover = hover
+                    .and_then(|index| hover_target(&view.tiles, index))
+                    .map(|target| (view.key.generation, view.key.zoom.clone(), target));
+                if hover.is_some() {
+                    if had_tip && new_hover.is_some() && new_hover == prev_hover {
+                        ui.tip = Some((x, y));
+                    } else {
+                        let _ = hwnd.SetTimer(TIP_TIMER, TIP_DELAY_MS, None);
+                    }
+                } else {
+                    let _ = hwnd.KillTimer(TIP_TIMER);
+                }
             }
             ui.cache = Some(MapCache {
                 view,
                 bitmap,
                 classic_font: classic,
+                free_total,
             });
+        } else if ui.mouse.is_some() {
+            let _ = hwnd.KillTimer(TIP_TIMER);
         }
+        hint_changed = ui.hint != prev_hint;
     }
 
     // Take the buffer out while the paint closure reads the rest of Ui.
@@ -2173,7 +3579,7 @@ fn paint_map(hdc: &w::HDC, hwnd: &w::HWND, session: &Session, ui: &mut Ui) -> w:
         }
     });
     ui.map_back_buffer = buffer;
-    result
+    result.map(|()| hint_changed)
 }
 
 /// Fill a progress bar's track `bar` for `activity`: the share done from

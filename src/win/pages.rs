@@ -336,8 +336,10 @@ fn help_blocks() -> Vec<(Block<'static>, String)> {
              double-click would open is outlined in blue, and the status row names it.",
         )),
         text(Block::Bullet(
-            "Scroll up to go one level into the folder under the pointer; scroll down to go up \
-             one.",
+            "Scroll up (or pinch out on a touchpad) to zoom into a clicked or keyboard-selected \
+             folder (or file's folder), stopping once it is open (press Esc, or Shift+Esc while \
+             scanning, to clear the selection and zoom under the pointer again); otherwise scroll \
+             up zooms under the pointer, and scroll down (or pinch in) goes up a level.",
         )),
         text(Block::Bullet(
             "The buttons left of the path go back, forward, and home to the whole drive; the \
