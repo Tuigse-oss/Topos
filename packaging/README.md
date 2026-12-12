@@ -195,7 +195,8 @@ never published; and the `msstore` job refuses to upload one.
    company fee in 2026; check the amount shown at sign-up). Microsoft
    verifies the company, which can take a few days.
 2. **Reserve the name.** Apps and games > New product > MSIX or PWA app,
-   and reserve the name `Topos`.
+   and reserve the name `Topos Disk Map` (matching `<Properties><DisplayName>`
+   in `packaging/msix/AppxManifest.xml`).
 3. **Copy the identity into the repository.** In the new product, open
    Product management > Product identity and add these repository variables
    (Settings > Secrets and variables > Actions > Variables), copying each
